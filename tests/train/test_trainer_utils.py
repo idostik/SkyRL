@@ -616,6 +616,57 @@ def test_handle_filter_sampling_accumulation():
     assert len(result2_uids) == 4
 
 
+def test_handle_filter_sampling_truncates_whole_groups_with_stepwise_rows():
+    """With step-wise trajectories a rollout is several rows, so a group has more rows than
+    n_samples_per_prompt. Truncation to train_batch_size prompts must keep every row of the kept groups."""
+    generator_output = {
+        "prompt_token_ids": [[1]] * 7,
+        "response_ids": [[10], [11], [12], [13], [14], [15], [16]],
+        # uid1: two rollouts, the first one with two rows; uid2 and uid3: two rollouts of one row each
+        "rewards": [0.0, 0.0, 1.0, 0.0, 1.0, 0.0, 1.0],
+        "loss_masks": [[1]] * 7,
+        "stop_reasons": ["stop"] * 7,
+        "rollout_metrics": None,
+        "rollout_logprobs": None,
+        "is_last_step": [False, True, True, True, True, True, True],
+    }
+    uids = ["uid1", "uid1", "uid1", "uid2", "uid2", "uid3", "uid3"]
+    sampling_config = {"train_batch_size": 2, "n_samples_per_prompt": 2, "max_sample_batches": 20}
+
+    result_output, result_uids, keep_sampling, state = handle_filter_sampling(
+        generator_output, uids, sampling_config, collected_state={"sample_batch_count": 1}
+    )
+
+    assert keep_sampling is False and state is None
+    # Two prompts are kept, with all five of their rows: a cut at 2 * 2 = 4 rows would drop uid2's last rollout.
+    assert result_uids == ["uid1", "uid1", "uid1", "uid2", "uid2"]
+    assert result_output["response_ids"] == [[10], [11], [12], [13], [14]]
+    assert result_output["is_last_step"] == [False, True, True, True, True]
+
+
+def test_handle_filter_sampling_keeps_all_rows_when_groups_fit():
+    """Exactly train_batch_size prompts with step-wise rows: nothing is cut, although there are more rows than
+    train_batch_size * n_samples_per_prompt."""
+    generator_output = {
+        "prompt_token_ids": [[1]] * 3,
+        "response_ids": [[10], [11], [12]],
+        "rewards": [0.0, 0.0, 1.0],
+        "loss_masks": [[1]] * 3,
+        "stop_reasons": ["stop"] * 3,
+        "rollout_metrics": None,
+        "rollout_logprobs": None,
+        "is_last_step": [False, True, True],
+    }
+    sampling_config = {"train_batch_size": 1, "n_samples_per_prompt": 2, "max_sample_batches": 20}
+
+    result_output, result_uids, keep_sampling, _ = handle_filter_sampling(
+        generator_output, ["uid1"] * 3, sampling_config, collected_state={"sample_batch_count": 1}
+    )
+
+    assert keep_sampling is False
+    assert result_uids == ["uid1"] * 3 and result_output["is_last_step"] == [False, True, True]
+
+
 def test_handle_filter_sampling_single_sample_per_prompt():
     """Test filter sampling with single sample per prompt."""
     generator_output = {
