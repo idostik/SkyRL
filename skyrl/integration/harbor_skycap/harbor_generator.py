@@ -24,9 +24,10 @@ import importlib
 import os
 import re
 import time
+from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Mapping, Optional
 from urllib.parse import urlparse
 from urllib.request import url2pathname
 
@@ -95,6 +96,8 @@ def _ran_out_of_context(results: Any) -> bool:
 
 #: skycap authenticates nothing, but LiteLLM won't build a client without a key.
 PLACEHOLDER_API_KEY = "skycap"
+# The loop's default thread pool is never sized below Python's own largest default.
+MIN_TRIAL_THREADS = 32
 
 
 class HarborSkycapGenerator(GeneratorInterface):
@@ -162,6 +165,7 @@ class HarborSkycapGenerator(GeneratorInterface):
         self._check_first_batch = check_first_batch
         self._first_batch_done = False
         self._rate_limiter = create_rate_limiter(getattr(generator_cfg, "rate_limit", None))
+        self._thread_pool: Optional[tuple] = None  # the loop whose default thread pool was sized, and its size
 
     async def close(self) -> None:
         """Close the pool's HTTP session. The generator can't generate afterwards."""
@@ -186,6 +190,7 @@ class HarborSkycapGenerator(GeneratorInterface):
         step = getattr(metadata, "global_step", None)
         phase = getattr(metadata, "training_phase", "train")
         cache_salt = self._cache_salt()
+        self._size_thread_pool(len(prompts))
 
         outcomes: List[Optional[TrialOutcome]] = [None] * len(prompts)
         attempts = [TrialAttempts() for _ in prompts]
@@ -228,6 +233,22 @@ class HarborSkycapGenerator(GeneratorInterface):
         )
         output["rollout_metrics"].update(trial_metrics(attempts))
         return output
+
+    def _size_thread_pool(self, batch: int) -> None:
+        """Let every trial in flight wait for a model reply in a thread at the same time.
+
+        An agent with a blocking model client calls it through ``asyncio.to_thread`` (TMax's Vanillux2Agent does, with
+        LiteLLM), which runs in the loop's default thread pool: ``min(32, cpus + 4)`` threads. With more trials in
+        flight than threads, only as many model calls as threads are in flight, whatever
+        ``generator.rate_limit.max_concurrency`` says, and a trial's wait for a thread counts against its time limit.
+        So the pool gets one thread per trial that can be in flight: the limiter's ``max_concurrency``, or the batch
+        when there is no such limit. It is never made smaller, and threads are only started when needed."""
+        size = max(MIN_TRIAL_THREADS, trials_in_flight(getattr(self.generator_cfg, "rate_limit", None), batch))
+        loop = asyncio.get_running_loop()
+        if self._thread_pool is not None and self._thread_pool[0] is loop and self._thread_pool[1] >= size:
+            return
+        loop.set_default_executor(ThreadPoolExecutor(max_workers=size, thread_name_prefix="harbor-trial"))
+        self._thread_pool = (loop, size)
 
     async def _trial(
         self,
@@ -397,6 +418,16 @@ class HarborSkycapGenerator(GeneratorInterface):
                 raise TypeError("harbor_trial_config.agent.kwargs.llm_kwargs.extra_body must be a mapping")
             extra_body["cache_salt"] = cache_salt
         return config
+
+
+def trials_in_flight(rate_limit: Any, batch: int) -> int:
+    """How many trials can run at once: ``rate_limit``'s ``max_concurrency`` when it is enabled and set (it also holds
+    across the per-prompt ``generate`` calls of fully async training), else the ``batch``."""
+    if rate_limit is None:
+        return batch
+    read = rate_limit.get if isinstance(rate_limit, Mapping) else lambda name, default=None: getattr(rate_limit, name, default)
+    limit = read("max_concurrency", None) if read("enabled", False) else None
+    return limit or batch
 
 
 def runs_in_sandbox(agent: Dict[str, Any]) -> bool:
