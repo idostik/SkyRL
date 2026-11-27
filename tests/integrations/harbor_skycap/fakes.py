@@ -9,13 +9,15 @@
   a script: a linear chat, a summarization (the history is rewritten), a
   discarded reply asked again for (mini-swe-agent's format-error retry), a
   timeout, a timeout before the agent's first model call (``stuck``), an agent that exits on skycap's context-length
-  error (``overflow``), one that raises it from the generator's process (``overflow_in_process``), a crash, or a
+  error (``overflow``), one that raises it from the generator's process (``overflow_in_process``), a crash, a wait
+  cancelled from inside the trial (``cancelled``), a trial that waits a minute (``waiting``), or a
   sandbox that times out starting on the first attempt
   (``slow_start``; "first" counts every trial of that task path since
   ``FakeTrial.configs`` was reset, so a test runs one such trial). Results carry Harbor's phase timings: the sandbox takes
   ``SETUP`` seconds to start, the agent ``AGENT`` and the verifier ``VERIFY``.
 """
 
+import asyncio
 from collections.abc import Mapping, Sequence
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -217,6 +219,11 @@ class FakeTrial:
         async with aiohttp.ClientSession() as session:
             if script == "crash":
                 raise RuntimeError("sandbox did not start")
+            if script == "cancelled":
+                # As Harbor passes on a wait that the sandbox provider's client gave up.
+                raise asyncio.CancelledError("the sandbox went away")
+            if script == "waiting":
+                await asyncio.sleep(60)
             if script == "silent":
                 # Verified, but the agent never called the model; and Harbor recorded no timings.
                 return verified(1.0, timed=False)

@@ -296,7 +296,8 @@ class HarborSkycapGenerator(GeneratorInterface):
         attempts: TrialAttempts,
     ) -> TrialOutcome:
         """One rollout, retried on unknown errors. Raises only ``SubmissionNotReportedError``, a configuration
-        error: one failed rollout must not cancel the batch.
+        error: one failed rollout must not cancel the batch. A cancellation of the trial itself (the batch was
+        cancelled) also passes through.
 
         A path rule that raises is not retried: the rule runs on what the trial captured, so another run of the
         trial would mostly pay for the sandbox and the agent again to fail the same way. The rollout is masked.
@@ -315,6 +316,15 @@ class HarborSkycapGenerator(GeneratorInterface):
             except SubmissionNotReportedError:
                 # A configuration error, the same for every trial: stops the run.
                 raise
+            except asyncio.CancelledError as error:
+                # Not an Exception, and Harbor re-raises it. When nobody cancelled this trial, a library gave up a wait
+                # inside it (Modal's client does when a sandbox goes away mid-command): a failed attempt like any
+                # other. Left uncaught, it ended the whole generate() call.
+                if asyncio.current_task().cancelling():
+                    raise
+                logger.warning(f"{prefix} was cancelled from inside the trial, not by the batch")
+                attempts.fail(error)
+                continue
             except Exception as error:  # noqa: BLE001 - retried, then masked
                 logger.warning(f"{prefix} failed: {type(error).__name__}: {error}")
                 attempts.fail(error)
@@ -488,7 +498,11 @@ def trials_in_flight(rate_limit: Any, batch: int) -> int:
     across the per-prompt ``generate`` calls of fully async training), else the ``batch``."""
     if rate_limit is None:
         return batch
-    read = rate_limit.get if isinstance(rate_limit, Mapping) else lambda name, default=None: getattr(rate_limit, name, default)
+    read = (
+        rate_limit.get
+        if isinstance(rate_limit, Mapping)
+        else lambda name, default=None: getattr(rate_limit, name, default)
+    )
     limit = read("max_concurrency", None) if read("enabled", False) else None
     return limit or batch
 

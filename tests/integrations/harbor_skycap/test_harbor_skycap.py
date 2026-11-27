@@ -243,7 +243,8 @@ async def test_the_generator_keeps_one_pool_across_batches(skycap, trials, gener
 @pytest.mark.asyncio
 async def test_every_trial_in_flight_can_wait_for_its_model_call_in_a_thread(skycap, trials, generator) -> None:
     """An agent with a blocking model client waits for each reply in `asyncio.to_thread`. The loop's default pool has
-    at most 32 threads, so without a larger one that is how many model calls are in flight, whatever the limiter allows."""
+    at most 32 threads, so without a larger one that is how many model calls are in flight, whatever the limiter allows.
+    """
     gen = generator()  # its limiter allows 64 trials at once
     await gen.generate(batch("linear"), disable_tqdm=True)
     together = threading.Barrier(64)  # passes only when 64 threads wait at the same time
@@ -575,6 +576,32 @@ async def test_a_crashing_trial_is_retried_on_a_fresh_trajectory_then_masked(sky
     assert metrics["generate/harbor/num_retried_attempts"] == harbor_generator.MAX_NUM_RETRIES_PER_TRIAL - 1
     assert metrics["generate/harbor/num_failed_attempts/RuntimeError"] == harbor_generator.MAX_NUM_RETRIES_PER_TRIAL
     assert not any(k.endswith("_time_mean") and k.startswith("generate/harbor/") for k in metrics)
+
+
+@pytest.mark.asyncio
+async def test_a_trial_cancelled_from_inside_is_retried_then_masked_and_the_batch_goes_on(
+    skycap, trials, generator
+) -> None:
+    """A sandbox provider's client can give up a wait by cancelling it (Modal's does when a sandbox goes away
+    mid-command). Harbor passes that on as CancelledError, which is not an Exception: uncaught, one such trial ended
+    the whole generate() call."""
+    out = await generator(check_first_batch=False).generate(batch("cancelled", "linear"), disable_tqdm=True)
+
+    assert out["stop_reasons"] == ["error", "complete"] and out["rewards"][1] == 1.0
+    metrics = out["rollout_metrics"]
+    assert metrics["generate/harbor/num_failed_attempts/CancelledError"] == harbor_generator.MAX_NUM_RETRIES_PER_TRIAL
+    assert not any(t.is_open for t in skycap.server.trajectories.values())
+
+
+@pytest.mark.asyncio
+async def test_cancelling_the_batch_still_cancels_its_trials(skycap, trials, generator) -> None:
+    running = asyncio.ensure_future(generator(check_first_batch=False).generate(batch("waiting"), disable_tqdm=True))
+    while not trials.configs:  # until the trial has started
+        await asyncio.sleep(0.01)
+    running.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await running
+    assert len(trials.configs) == 1  # not retried
 
 
 @pytest.mark.asyncio
