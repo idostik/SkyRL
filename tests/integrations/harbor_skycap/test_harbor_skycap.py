@@ -4,6 +4,7 @@ server in token mode, which calls a mock SkyRL router."""
 import asyncio
 import re
 import resource
+import threading
 from dataclasses import replace
 from types import SimpleNamespace
 
@@ -41,6 +42,7 @@ from skyrl.integration.harbor_skycap.compose import (  # noqa: E402
 from skyrl.integration.harbor_skycap.engine import SkyRLEngine  # noqa: E402
 from skyrl.integration.harbor_skycap.harbor_generator import (
     HarborSkycapGenerator,  # noqa: E402
+    trials_in_flight,
 )
 from skyrl.train.generators.base import TrajectoryID  # noqa: E402
 from skyrl.train.generators.utils import concatenate_generator_outputs  # noqa: E402
@@ -236,6 +238,24 @@ async def test_the_generator_keeps_one_pool_across_batches(skycap, trials, gener
         out = await gen.generate(batch("linear"), disable_tqdm=True)
         assert out["rewards"] == [1.0]
     assert gen.pool is pool
+
+
+@pytest.mark.asyncio
+async def test_every_trial_in_flight_can_wait_for_its_model_call_in_a_thread(skycap, trials, generator) -> None:
+    """An agent with a blocking model client waits for each reply in `asyncio.to_thread`. The loop's default pool has
+    at most 32 threads, so without a larger one that is how many model calls are in flight, whatever the limiter allows."""
+    gen = generator()  # its limiter allows 64 trials at once
+    await gen.generate(batch("linear"), disable_tqdm=True)
+    together = threading.Barrier(64)  # passes only when 64 threads wait at the same time
+    await asyncio.gather(*[asyncio.to_thread(together.wait, 5) for _ in range(64)])
+
+
+def test_the_trials_in_flight_are_the_limiters_or_the_batch() -> None:
+    assert trials_in_flight(RateLimiterConfig(enabled=True, max_concurrency=240), 8) == 240
+    assert trials_in_flight({"enabled": True, "max_concurrency": 240}, 256) == 240
+    assert trials_in_flight(RateLimiterConfig(enabled=False, max_concurrency=240), 256) == 256
+    assert trials_in_flight(RateLimiterConfig(enabled=True, trajectories_per_second=2.0), 256) == 256
+    assert trials_in_flight(None, 256) == 256
 
 
 @pytest.mark.asyncio
