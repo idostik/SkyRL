@@ -107,6 +107,9 @@ wait "$_vx_pid"
 _vx_ec=$?
 trap '' USR1
 _vx_kill_group KILL "$_vx_dog"
+# Reap the watchdog quietly: bash otherwise reports the killed job ("line 8: <pid> Killed ( trap - ... )") on this
+# script's stderr, and the agent reads those three lines after every command.
+wait "$_vx_dog" 2>/dev/null
 trap - HUP INT TERM
 [ "$_vx_ec" -eq {_TIMEOUT_EXIT_CODE} ] && printf '{_TIMEOUT_EXIT_CODE}\\n' > {q(marker)}
 _vx_collect
