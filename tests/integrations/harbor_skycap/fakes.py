@@ -9,12 +9,15 @@
   a script: a linear chat, a summarization (the history is rewritten), a
   discarded reply asked again for (mini-swe-agent's format-error retry), a
   timeout, a timeout before the agent's first model call (``stuck``), an agent that exits on skycap's context-length
-  error (``overflow``), a crash, or a sandbox that times out starting on the first attempt
+  error (``overflow``), one that raises it from the generator's process (``overflow_in_process``), a crash, a wait
+  cancelled from inside the trial (``cancelled``), a trial that waits a minute (``waiting``), or a
+  sandbox that times out starting on the first attempt
   (``slow_start``; "first" counts every trial of that task path since
   ``FakeTrial.configs`` was reset, so a test runs one such trial). Results carry Harbor's phase timings: the sandbox takes
   ``SETUP`` seconds to start, the agent ``AGENT`` and the verifier ``VERIFY``.
 """
 
+import asyncio
 from collections.abc import Mapping, Sequence
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -216,6 +219,11 @@ class FakeTrial:
         async with aiohttp.ClientSession() as session:
             if script == "crash":
                 raise RuntimeError("sandbox did not start")
+            if script == "cancelled":
+                # As Harbor passes on a wait that the sandbox provider's client gave up.
+                raise asyncio.CancelledError("the sandbox went away")
+            if script == "waiting":
+                await asyncio.sleep(60)
             if script == "silent":
                 # Verified, but the agent never called the model; and Harbor recorded no timings.
                 return verified(1.0, timed=False)
@@ -228,6 +236,39 @@ class FakeTrial:
             history.append(await chat(session, history))
             if script == "timeout":
                 return verified(0.0, "AgentTimeoutError")
+            if script == "verifier_timeout":
+                # The agent finished; its tests outran the verifier's timeout, so Harbor has no verifier result.
+                return verified(1.0, "VerifierTimeoutError")
+            if script in ("submitted", "unsubmitted"):
+                # An agent that reports whether it submitted. Harbor grades the trial either way.
+                result = verified(1.0)
+                result.agent_result = SimpleNamespace(metadata={"submitted": script == "submitted"})
+                return result
+            if script in ("multistep_submitted", "multistep_unsubmitted", "multistep_timed_out"):
+                # A multi-step trial: Harbor keeps each step's context and error on its step result, none at the
+                # top, and still verifies a step whose agent failed.
+                result = verified(1.0)
+                result.agent_result = None
+                last = SimpleNamespace(
+                    agent_result=SimpleNamespace(metadata={"submitted": script == "multistep_submitted"}),
+                    exception_info=None,
+                )
+                if script == "multistep_timed_out":
+                    # Timed out before reporting.
+                    last.agent_result = SimpleNamespace(metadata=None)
+                    last.exception_info = SimpleNamespace(exception_type="AgentTimeoutError")
+                result.step_results = [
+                    SimpleNamespace(agent_result=SimpleNamespace(metadata={"submitted": False}), exception_info=None),
+                    last,
+                ]
+                return result
+            if script == "crashed":
+                # An agent that exited non-zero before reporting anything; Harbor still grades the trial.
+                result = verified(1.0)
+                result.exception_info = SimpleNamespace(
+                    exception_type="NonZeroAgentExitCodeError", exception_message="Command failed (exit 1)"
+                )
+                return result
             if script == "overflow":
                 # mini-swe-agent exiting on skycap's context-length 400: Harbor sees only a non-zero exit, and
                 # still runs the verifier.
@@ -246,6 +287,15 @@ class FakeTrial:
                 )
                 result.trial_uri = trial_dir.as_uri()
                 return result
+            if script == "overflow_in_process":
+                # An agent calling LiteLLM from the generator's process (Tmax's Vanillux2): LiteLLM raises skycap's
+                # 400 as a plain BadRequestError, the agent lets it out, and Harbor runs no verifier.
+                return verified(
+                    1.0,
+                    "BadRequestError",
+                    message='litellm.BadRequestError: Hosted_vllmException - {"error":{"message":"prompt of 65622 '
+                    'tokens leaves no room within max_model_len=65536","code":"context_length_exceeded"}}',
+                )
             history += [{"role": "user", "content": "ok"}]
             if script == "discard":
                 # As mini-swe-agent on a format error: the reply is dropped from the history and the

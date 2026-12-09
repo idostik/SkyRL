@@ -616,6 +616,57 @@ def test_handle_filter_sampling_accumulation():
     assert len(result2_uids) == 4
 
 
+def test_handle_filter_sampling_truncates_whole_groups_with_stepwise_rows():
+    """With step-wise trajectories a rollout is several rows, so a group has more rows than
+    n_samples_per_prompt. Truncation to train_batch_size prompts must keep every row of the kept groups."""
+    generator_output = {
+        "prompt_token_ids": [[1]] * 7,
+        "response_ids": [[10], [11], [12], [13], [14], [15], [16]],
+        # uid1: two rollouts, the first one with two rows; uid2 and uid3: two rollouts of one row each
+        "rewards": [0.0, 0.0, 1.0, 0.0, 1.0, 0.0, 1.0],
+        "loss_masks": [[1]] * 7,
+        "stop_reasons": ["stop"] * 7,
+        "rollout_metrics": None,
+        "rollout_logprobs": None,
+        "is_last_step": [False, True, True, True, True, True, True],
+    }
+    uids = ["uid1", "uid1", "uid1", "uid2", "uid2", "uid3", "uid3"]
+    sampling_config = {"train_batch_size": 2, "n_samples_per_prompt": 2, "max_sample_batches": 20}
+
+    result_output, result_uids, keep_sampling, state = handle_filter_sampling(
+        generator_output, uids, sampling_config, collected_state={"sample_batch_count": 1}
+    )
+
+    assert keep_sampling is False and state is None
+    # Two prompts are kept, with all five of their rows: a cut at 2 * 2 = 4 rows would drop uid2's last rollout.
+    assert result_uids == ["uid1", "uid1", "uid1", "uid2", "uid2"]
+    assert result_output["response_ids"] == [[10], [11], [12], [13], [14]]
+    assert result_output["is_last_step"] == [False, True, True, True, True]
+
+
+def test_handle_filter_sampling_keeps_all_rows_when_groups_fit():
+    """Exactly train_batch_size prompts with step-wise rows: nothing is cut, although there are more rows than
+    train_batch_size * n_samples_per_prompt."""
+    generator_output = {
+        "prompt_token_ids": [[1]] * 3,
+        "response_ids": [[10], [11], [12]],
+        "rewards": [0.0, 0.0, 1.0],
+        "loss_masks": [[1]] * 3,
+        "stop_reasons": ["stop"] * 3,
+        "rollout_metrics": None,
+        "rollout_logprobs": None,
+        "is_last_step": [False, True, True],
+    }
+    sampling_config = {"train_batch_size": 1, "n_samples_per_prompt": 2, "max_sample_batches": 20}
+
+    result_output, result_uids, keep_sampling, _ = handle_filter_sampling(
+        generator_output, ["uid1"] * 3, sampling_config, collected_state={"sample_batch_count": 1}
+    )
+
+    assert keep_sampling is False
+    assert result_uids == ["uid1"] * 3 and result_output["is_last_step"] == [False, True, True]
+
+
 def test_handle_filter_sampling_single_sample_per_prompt():
     """Test filter sampling with single sample per prompt."""
     generator_output = {
@@ -1361,3 +1412,65 @@ def test_validate_generator_output_allows_sample_support_under_step_wise():
     output["rollout_sample_support"] = [_support(len(response)) for response in output["response_ids"]]
 
     validate_generator_output(num_prompts=1, generator_output=output, step_wise=True)
+
+
+def _zero_variance_batch():
+    # two prompts, two samples each, every group's rewards identical -> std == 0 for all groups
+    return {
+        "prompt_token_ids": [[1, 2], [1, 2], [3, 4], [3, 4]],
+        "response_ids": [[5, 6], [5, 7], [8, 9], [8, 10]],
+        "rewards": [1.0, 1.0, 0.0, 0.0],
+        "loss_masks": [[1, 1]] * 4,
+        "stop_reasons": ["stop"] * 4,
+        "rollout_metrics": None,
+        "rollout_logprobs": None,
+    }
+
+
+def test_handle_filter_sampling_all_zero_variance_first_batch():
+    """A first batch where every group has zero reward variance must not crash; keep sampling."""
+    sampling_config = {"train_batch_size": 2, "n_samples_per_prompt": 2, "max_sample_batches": 20}
+    out, uids, keep_sampling, state = handle_filter_sampling(
+        _zero_variance_batch(),
+        ["uid1", "uid1", "uid2", "uid2"],
+        sampling_config,
+        collected_state={"sample_batch_count": 1},
+    )
+    assert keep_sampling is True
+    assert state["num_prompts_in_batch"] == 0
+    assert "collected_generator_output" not in state
+
+
+def test_handle_filter_sampling_zero_variance_batch_after_partial_collection():
+    """A zero-variance batch after a partially filled one keeps what was collected, then a later batch completes it."""
+    sampling_config = {"train_batch_size": 2, "n_samples_per_prompt": 2, "max_sample_batches": 20}
+    good1 = {
+        "prompt_token_ids": [[1, 2], [3, 4]],
+        "response_ids": [[5, 6], [7, 8]],
+        "rewards": [1.0, 0.0],
+        "loss_masks": [[1, 1]] * 2,
+        "stop_reasons": ["stop"] * 2,
+        "rollout_metrics": None,
+        "rollout_logprobs": None,
+    }
+    _, _, keep1, state = handle_filter_sampling(
+        good1, ["a", "a"], sampling_config, collected_state={"sample_batch_count": 1}
+    )
+    assert keep1 is True and state["num_prompts_in_batch"] == 1
+    _, _, keep2, state = handle_filter_sampling(
+        _zero_variance_batch(), ["b", "b", "c", "c"], sampling_config, collected_state=state
+    )
+    assert keep2 is True and state["num_prompts_in_batch"] == 1
+    assert len(state["collected_generator_output"]["prompt_token_ids"]) == 2
+    good2 = {
+        "prompt_token_ids": [[9, 9], [9, 8]],
+        "response_ids": [[1, 1], [1, 2]],
+        "rewards": [0.0, 1.0],
+        "loss_masks": [[1, 1]] * 2,
+        "stop_reasons": ["stop"] * 2,
+        "rollout_metrics": None,
+        "rollout_logprobs": None,
+    }
+    out, uids, keep3, state3 = handle_filter_sampling(good2, ["d", "d"], sampling_config, collected_state=state)
+    assert keep3 is False and state3 is None
+    assert len(out["prompt_token_ids"]) == 4 and uids == ["a", "a", "d", "d"]

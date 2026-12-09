@@ -3,6 +3,8 @@ server in token mode, which calls a mock SkyRL router."""
 
 import asyncio
 import re
+import resource
+import threading
 from dataclasses import replace
 from types import SimpleNamespace
 
@@ -40,6 +42,7 @@ from skyrl.integration.harbor_skycap.compose import (  # noqa: E402
 from skyrl.integration.harbor_skycap.engine import SkyRLEngine  # noqa: E402
 from skyrl.integration.harbor_skycap.harbor_generator import (
     HarborSkycapGenerator,  # noqa: E402
+    trials_in_flight,
 )
 from skyrl.train.generators.base import TrajectoryID  # noqa: E402
 from skyrl.train.generators.utils import concatenate_generator_outputs  # noqa: E402
@@ -235,6 +238,25 @@ async def test_the_generator_keeps_one_pool_across_batches(skycap, trials, gener
         out = await gen.generate(batch("linear"), disable_tqdm=True)
         assert out["rewards"] == [1.0]
     assert gen.pool is pool
+
+
+@pytest.mark.asyncio
+async def test_every_trial_in_flight_can_wait_for_its_model_call_in_a_thread(skycap, trials, generator) -> None:
+    """An agent with a blocking model client waits for each reply in `asyncio.to_thread`. The loop's default pool has
+    at most 32 threads, so without a larger one that is how many model calls are in flight, whatever the limiter allows.
+    """
+    gen = generator()  # its limiter allows 64 trials at once
+    await gen.generate(batch("linear"), disable_tqdm=True)
+    together = threading.Barrier(64)  # passes only when 64 threads wait at the same time
+    await asyncio.gather(*[asyncio.to_thread(together.wait, 5) for _ in range(64)])
+
+
+def test_the_trials_in_flight_are_the_limiters_or_the_batch() -> None:
+    assert trials_in_flight(RateLimiterConfig(enabled=True, max_concurrency=240), 8) == 240
+    assert trials_in_flight({"enabled": True, "max_concurrency": 240}, 256) == 240
+    assert trials_in_flight(RateLimiterConfig(enabled=False, max_concurrency=240), 256) == 256
+    assert trials_in_flight(RateLimiterConfig(enabled=True, trajectories_per_second=2.0), 256) == 256
+    assert trials_in_flight(None, 256) == 256
 
 
 @pytest.mark.asyncio
@@ -447,13 +469,93 @@ async def test_a_timeout_before_the_first_model_call_is_still_a_timeout(skycap, 
     assert metrics["generate/skycap/num_error_trajectories"] == 0
 
 
-@pytest.mark.asyncio
-async def test_an_agent_that_exits_on_skycaps_context_length_error_is_a_context_length_trial(
-    skycap, trials, generator
-) -> None:
-    out = await generator(apply_overlong_filtering=True).generate(batch("overflow", "linear"), disable_tqdm=True)
+def rows_of(out, trajectory_id: TrajectoryID) -> list[int]:
+    return [i for i, t in enumerate(out["trajectory_ids"]) if t == trajectory_id]
 
-    overflow = out["trajectory_ids"].index(TrajectoryID("overflow", 0))
+
+# "timeout" got a model call out before it timed out; "stuck" timed out before its first, so nothing trains.
+@pytest.mark.parametrize("script, trains", [("timeout", True), ("stuck", False)])
+@pytest.mark.asyncio
+async def test_with_train_timeouts_a_timeout_scores_0_and_its_instance_trains(
+    skycap, trials, generator, script, trains
+) -> None:
+    # 1 of 2 timed out, above the default fraction: without train_timeouts the whole instance would be masked.
+    ids = [TrajectoryID("mixed", 0), TrajectoryID("mixed", 1)]
+    out = await generator(train_timeouts=True).generate(
+        {"prompts": [script, "linear"], "trajectory_ids": ids, "batch_metadata": None}, disable_tqdm=True
+    )
+    validate_generator_output(2, out, step_wise=True)
+
+    timed_out = rows_of(out, ids[0])
+    assert all(out["rewards"][i] == 0.0 and out["stop_reasons"][i] == "agent_timeout" for i in timed_out)
+    assert any(any(out["loss_masks"][i]) for i in timed_out) == trains
+    assert all(out["rewards"][i] == 1.0 and any(out["loss_masks"][i]) for i in rows_of(out, ids[1]))
+    metrics = out["rollout_metrics"]
+    assert metrics["generate/skycap/num_timeout_trajectories"] == 1
+    assert metrics["generate/skycap/num_masked_instances"] == 0
+    assert metrics["generate/skycap/num_traj_masked_individually"] == 0
+    assert metrics["generate/harbor/num_retried_attempts"] == 0
+
+
+@pytest.mark.parametrize("train_timeouts", [False, True])
+@pytest.mark.asyncio
+async def test_a_verifier_timeout_masks_its_instance_unless_timeouts_train(
+    skycap, trials, generator, train_timeouts
+) -> None:
+    out = await generator(train_timeouts=train_timeouts, check_first_batch=False).generate(
+        batch("verifier_timeout"), disable_tqdm=True
+    )
+
+    stop_reason = "verifier_timeout" if train_timeouts else "error"
+    assert out["rewards"] == [0.0] and out["stop_reasons"] == [stop_reason]
+    assert any(out["loss_masks"][0]) == train_timeouts
+    # Retried as an error; trained at once as a timeout.
+    assert len(trials.configs) == (1 if train_timeouts else harbor_generator.MAX_NUM_RETRIES_PER_TRIAL)
+    assert out["rollout_metrics"]["generate/skycap/num_verifier_timeout_trajectories"] == int(train_timeouts)
+
+
+@pytest.mark.parametrize(
+    "script, require_submission, reward, unsubmitted",
+    [
+        ("submitted", True, 1.0, 0),
+        ("unsubmitted", True, 0.0, 1),
+        ("unsubmitted", False, 1.0, 0),
+        # The last step's report counts.
+        ("multistep_submitted", True, 1.0, 0),
+        ("multistep_unsubmitted", True, 0.0, 1),
+        # An agent that failed before reporting didn't submit; Harbor graded it anyway. A multi-step trial records
+        # the failure on its step.
+        ("crashed", True, 0.0, 1),
+        ("multistep_timed_out", True, 0.0, 1),
+    ],
+)
+@pytest.mark.asyncio
+async def test_require_submission_scores_0_a_trial_its_agent_never_submitted(
+    skycap, trials, generator, script, require_submission, reward, unsubmitted
+) -> None:
+    # The verifier passes every one of these trials.
+    out = await generator(require_submission=require_submission).generate(batch(script), disable_tqdm=True)
+
+    assert out["rewards"] == [reward] and out["stop_reasons"] == ["complete"] and any(out["loss_masks"][0])
+    assert out["rollout_metrics"]["generate/skycap/num_unsubmitted_trajectories"] == unsubmitted
+
+
+@pytest.mark.asyncio
+async def test_require_submission_stops_the_run_when_the_agent_reports_nothing(skycap, trials, generator) -> None:
+    with pytest.raises(harbor_generator.SubmissionNotReportedError, match="generator.require_submission"):
+        await generator(require_submission=True).generate(batch("linear"), disable_tqdm=True)
+    # A configuration error: not retried.
+    assert len(trials.configs) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("script", ["overflow", "overflow_in_process"], ids=["installed-agent", "in-process-agent"])
+async def test_an_agent_that_stops_on_skycaps_context_length_error_is_a_context_length_trial(
+    skycap, trials, generator, script
+) -> None:
+    out = await generator(apply_overlong_filtering=True).generate(batch(script, "linear"), disable_tqdm=True)
+
+    overflow = out["trajectory_ids"].index(TrajectoryID(script, 0))
     # Not the verifier's reward: the agent stopped, it didn't finish.
     assert out["rewards"][overflow] == 0.0 and out["stop_reasons"][overflow] == "context_length"
     assert not any(out["loss_masks"][overflow])
@@ -474,6 +576,32 @@ async def test_a_crashing_trial_is_retried_on_a_fresh_trajectory_then_masked(sky
     assert metrics["generate/harbor/num_retried_attempts"] == harbor_generator.MAX_NUM_RETRIES_PER_TRIAL - 1
     assert metrics["generate/harbor/num_failed_attempts/RuntimeError"] == harbor_generator.MAX_NUM_RETRIES_PER_TRIAL
     assert not any(k.endswith("_time_mean") and k.startswith("generate/harbor/") for k in metrics)
+
+
+@pytest.mark.asyncio
+async def test_a_trial_cancelled_from_inside_is_retried_then_masked_and_the_batch_goes_on(
+    skycap, trials, generator
+) -> None:
+    """A sandbox provider's client can give up a wait by cancelling it (Modal's does when a sandbox goes away
+    mid-command). Harbor passes that on as CancelledError, which is not an Exception: uncaught, one such trial ended
+    the whole generate() call."""
+    out = await generator(check_first_batch=False).generate(batch("cancelled", "linear"), disable_tqdm=True)
+
+    assert out["stop_reasons"] == ["error", "complete"] and out["rewards"][1] == 1.0
+    metrics = out["rollout_metrics"]
+    assert metrics["generate/harbor/num_failed_attempts/CancelledError"] == harbor_generator.MAX_NUM_RETRIES_PER_TRIAL
+    assert not any(t.is_open for t in skycap.server.trajectories.values())
+
+
+@pytest.mark.asyncio
+async def test_cancelling_the_batch_still_cancels_its_trials(skycap, trials, generator) -> None:
+    running = asyncio.ensure_future(generator(check_first_batch=False).generate(batch("waiting"), disable_tqdm=True))
+    while not trials.configs:  # until the trial has started
+        await asyncio.sleep(0.01)
+    running.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await running
+    assert len(trials.configs) == 1  # not retried
 
 
 @pytest.mark.asyncio
@@ -589,6 +717,20 @@ async def test_with_r3_a_trial_without_routes_is_retried_then_masked(generator, 
     assert out["rollout_expert_indices"] is None
 
 
+@pytest.mark.asyncio
+async def test_with_r3_a_trained_timeout_without_routes_trains_nothing_and_is_not_retried(
+    generator, router, trials
+) -> None:
+    router.routes = False
+    out = await generator(inference_engine=R3, train_timeouts=True, check_first_batch=False).generate(
+        batch("timeout"), disable_tqdm=True
+    )
+
+    assert out["loss_masks"] == [[0]] and out["stop_reasons"] == ["agent_timeout"] and out["rewards"] == [0.0]
+    assert len(trials.configs) == 1
+    assert out["rollout_metrics"]["generate/skycap/num_missing_route_trajectories"] == 1
+
+
 def test_the_generator_refuses_configs_it_cannot_serve() -> None:
     with pytest.raises(ValueError, match="step_wise_trajectories"):
         HarborSkycapGenerator(generator_cfg(step_wise_trajectories=False), {}, ["http://x"])
@@ -634,6 +776,21 @@ def test_the_servers_render_with_the_generators_chat_template_kwargs(monkeypatch
     cfg.generator.chat_template_kwargs = {"reasoning_effort": 0.9}
     main_harbor_skycap.start_skycap(cfg, "http://router")
     assert [settings["chat_template_kwargs"] for settings in started] == [None, {"reasoning_effort": 0.9}]
+
+
+@pytest.mark.parametrize(
+    "soft, hard, raised_to",
+    [(1024, 524288, 524288), (524288, 524288, None), (1024, resource.RLIM_INFINITY, 1 << 20)],
+    ids=["below-hard", "at-hard", "unlimited-hard"],
+)
+def test_the_driver_raises_its_open_file_limit_for_the_trials(monkeypatch, soft, hard, raised_to) -> None:
+    from examples.train_integrations.harbor_skycap.entrypoints import main_harbor_skycap
+
+    calls = []
+    monkeypatch.setattr(resource, "getrlimit", lambda _: (soft, hard))
+    monkeypatch.setattr(resource, "setrlimit", lambda _, limits: calls.append(limits))
+    main_harbor_skycap._raise_open_file_limit()
+    assert calls == ([] if raised_to is None else [(raised_to, hard)])
 
 
 def test_the_engine_rejects_support_that_does_not_cover_the_completion() -> None:
