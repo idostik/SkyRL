@@ -14,6 +14,7 @@ run inside their sandbox (mini-swe-agent, ...) reach it through
 
 import asyncio
 import os
+import resource
 import sys
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional
@@ -30,6 +31,7 @@ from skyrl.train.utils.utils import initialize_ray
 from ...harbor.entrypoints.main_harbor import (
     HARBOR_DEFAULT_CONFIG,
     HarborExp,
+    HarborGeneratorConfig,
     HarborSkyRLConfig,
     _deep_merge,
 )
@@ -126,7 +128,27 @@ class SkycapConfig:
 
 
 @dataclass
+class HarborSkycapGeneratorConfig(HarborGeneratorConfig):
+    """The Harbor generator config, plus how harbor_skycap scores a trial that hit a limit."""
+
+    train_timeouts: bool = False
+    """Train a trial that hit Harbor's agent or verifier timeout at reward 0 (``AgentTimeoutError``,
+    ``VerifierTimeoutError``), instead of masking it. Off (default): an agent timeout is masked, alone or with its
+    instance (``timeout_mask_instance_fraction``), and a verifier timeout masks its instance. On: neither masks
+    anything and ``timeout_mask_instance_fraction`` no longer applies, so the model learns that running out of time
+    is failing, as Tmax trains. An agent timeout skycap captured nothing usable from still counts as a 0 in its
+    instance and trains nothing."""
+    require_submission: bool = False
+    """Score 0 a trial whose agent reports it never submitted, whatever the verifier says (Harbor grades every
+    trial). The agent reports it as a bool under ``"submitted"`` in the ``metadata`` of the Harbor ``AgentContext``
+    its ``run`` gets, which starts as ``None``: ``context.metadata = {**(context.metadata or {}), "submitted": ...}``.
+    In a multi-step task the last step's report counts. An agent that failed and reported nothing didn't submit; a
+    trial whose agent ran cleanly and reported nothing stops the run. Harbor's own agents don't report it."""
+
+
+@dataclass
 class HarborSkycapConfig(HarborSkyRLConfig):
+    generator: HarborSkycapGeneratorConfig = field(default_factory=HarborSkycapGeneratorConfig)
     skycap: SkycapConfig = field(default_factory=SkycapConfig)
 
 
@@ -236,8 +258,25 @@ class HarborSkycapExp(HarborExp):
                 asyncio.run(self.generator.close())
 
 
+def _raise_open_file_limit() -> None:
+    """Raise this process's soft limit on open files to its hard limit.
+
+    The trials run in this process: each holds a connection to its sandbox and one per LLM call in flight, so a few
+    hundred concurrent trials exceed the usual soft limit of 1024 and fail with `[Errno 24] Too many open files`."""
+    soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    target = hard if hard != resource.RLIM_INFINITY else 1 << 20
+    if soft >= target:
+        return
+    try:
+        resource.setrlimit(resource.RLIMIT_NOFILE, (target, hard))
+        logger.info(f"raised the open-file limit from {soft} to {target}")
+    except (ValueError, OSError) as exc:
+        logger.warning(f"could not raise the open-file limit from {soft}: {exc}")
+
+
 @ray.remote(num_cpus=1)
 def skyrl_entrypoint(cfg):
+    _raise_open_file_limit()
     HarborSkycapExp(cfg).run()
 
 

@@ -570,6 +570,13 @@ def handle_filter_sampling(
         if traj_uid in kept_uids_set:
             kept_traj_idxs.append(idx)
 
+    # If every group in this batch has zero reward variance, nothing is kept. Slicing with an empty index list
+    # would fail in slice_generator_output ("indices must be non-empty"), so collect nothing and keep sampling.
+    if not kept_traj_idxs:
+        collected_state.setdefault("num_prompts_in_batch", 0)
+        logger.info("Dynamic sampling: batch had no groups with reward variance; resampling")
+        return generator_output, uids, True, collected_state
+
     # Apply filtering to generator output
     filtered_output = filter_generator_output(generator_output, kept_traj_idxs)
     filtered_uids = [uids[idx] for idx in kept_traj_idxs]
@@ -602,15 +609,18 @@ def handle_filter_sampling(
             f"Dynamic sampling: collected {collected_state['num_prompts_in_batch']} >= {target_batch_size} prompts"
         )
         logger.info("==================================================")
-        # Truncate to exact batch size if needed
-        n_samples_per_prompt = sampling_config.get("n_samples_per_prompt", 1)
-        max_trajectories = target_batch_size * n_samples_per_prompt
+        # Truncate to exactly `target_batch_size` prompts if more were collected. Whole groups are kept, not a
+        # row count: with step-wise trajectories a rollout is several rows, so a group has more rows than
+        # `n_samples_per_prompt`, and cutting at `target_batch_size * n_samples_per_prompt` rows would drop the
+        # last group's final rollouts (or cut one mid-rollout, losing its `is_last_step` row).
         final_output = collected_state["collected_generator_output"]
         final_uids = collected_state["collected_uids"]
 
-        if len(final_uids) > max_trajectories:
-            final_output = filter_generator_output(final_output, list(range(max_trajectories)))
-            final_uids = final_uids[:max_trajectories]
+        kept_groups = set(list(dict.fromkeys(final_uids))[:target_batch_size])
+        if len(kept_groups) < len(set(final_uids)):
+            kept_idxs = [idx for idx, uid in enumerate(final_uids) if uid in kept_groups]
+            final_output = filter_generator_output(final_output, kept_idxs)
+            final_uids = [final_uids[idx] for idx in kept_idxs]
 
         return final_output, final_uids, False, None
 
