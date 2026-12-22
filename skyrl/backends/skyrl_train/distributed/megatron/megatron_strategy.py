@@ -121,6 +121,34 @@ def _patched_update_fp32_params_by_new_state(self):
         fp32_param.data.copy_(v["master_param"])
 
 
+def _saved_param_groups(optimizer_state) -> list:
+    """The param groups of a loaded (possibly chained) Megatron optimizer state."""
+    if not isinstance(optimizer_state, dict):
+        return []
+    groups = optimizer_state.get("param_groups")
+    if isinstance(groups, list):
+        return groups
+    return [group for value in optimizer_state.values() for group in _saved_param_groups(value)]
+
+
+def use_configured_learning_rate(state_dict: dict, scheduler) -> bool:
+    """Continue a checkpoint with the run's learning rate when it differs from the saved one; whether it did.
+
+    Megatron pairs saved and current param groups by their ``max_lr`` and ``min_lr``, and its scheduler asserts that
+    they are unchanged, so without this a resume with another ``optimizer_config.lr`` fails. The saved values are
+    replaced before the load; the optimizer's moments and the step count stay.
+    """
+    saved = state_dict["lr_scheduler"]
+    changed = {key: (saved[key], getattr(scheduler, key)) for key in ("max_lr", "min_lr")}
+    changed = {key: (old, new) for key, (old, new) in changed.items() if old != new}
+    for key, (old, new) in changed.items():
+        saved[key] = new
+        for group in _saved_param_groups(state_dict.get("optimizer")):
+            if group.get(key) == old:  # a group with a rate of its own keeps it
+                group[key] = new
+    return bool(changed)
+
+
 @contextlib.contextmanager
 def _without_stub_optimizers(optimizer):
     """Temporarily drop stub sub-optimizers from a ChainedOptimizer for checkpoint save/load.
@@ -639,6 +667,10 @@ class MegatronStrategy(DistributedStrategy):
             self.print("Loaded model state dict.")
         else:
             self._load_lora_adapters(unwrapped_model, ckpt_dir)
+
+        if scheduler and load_lr_scheduler_states and "lr_scheduler" in state_dict:
+            if use_configured_learning_rate(state_dict, scheduler):
+                self.print(f"Continuing with the configured learning rate {scheduler.max_lr}, not the checkpoint's.")
 
         if optimizer and load_optimizer_states:
             assert (

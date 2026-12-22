@@ -11,6 +11,13 @@ import pytest
 
 pytest.importorskip("megatron.core")
 
+from megatron.core.optimizer.optimizer import (  # noqa: E402
+    get_param_group_identifier_tuple,
+)
+
+from skyrl.backends.skyrl_train.distributed.megatron.megatron_strategy import (  # noqa: E402
+    use_configured_learning_rate,
+)
 from skyrl.backends.skyrl_train.distributed.megatron.optimizer import (  # noqa: E402
     get_megatron_optimizer_param_scheduler,
 )
@@ -64,3 +71,30 @@ def test_unknown_training_steps():
     assert _lrs("constant_with_warmup", num_training_steps=None, steps=WARMUP)[-1] == pytest.approx(LR)
     with pytest.raises(ValueError, match="number of training steps is unknown"):
         _lrs("cosine", num_training_steps=None)
+
+
+def test_resume_with_another_learning_rate_uses_the_configured_one():
+    """The saved param groups match the current ones, and the schedule goes on from the saved step at the new rate."""
+
+    def build(lr):
+        optimizer = SimpleNamespace(param_groups=[{"params": [], "max_lr": lr, "min_lr": 0.0}])
+        config = OptimizerConfig(lr=lr, num_warmup_steps=0, scheduler="constant_with_warmup")
+        return optimizer, get_megatron_optimizer_param_scheduler(optimizer, config, num_training_steps=TOTAL)
+
+    saved_optimizer, saved_scheduler = build(LR)
+    saved_scheduler.step(3)
+    own_rate = {"params": [], "max_lr": 7e-7, "min_lr": 0.0}
+    chained = {
+        0: {"optimizer": {"param_groups": [dict(saved_optimizer.param_groups[0])]}},
+        1: {"param_groups": [own_rate]},
+    }
+    state = {"optimizer": chained, "lr_scheduler": saved_scheduler.state_dict()}
+
+    optimizer, scheduler = build(3 * LR)
+    assert use_configured_learning_rate(state, scheduler)
+    saved_group = chained[0]["optimizer"]["param_groups"][0]
+    assert get_param_group_identifier_tuple(saved_group) == get_param_group_identifier_tuple(optimizer.param_groups[0])
+    assert own_rate["max_lr"] == 7e-7
+    scheduler.load_state_dict(state["lr_scheduler"])
+    assert scheduler.num_steps == 3 and optimizer.param_groups[0]["lr"] == pytest.approx(3 * LR)
+    assert not use_configured_learning_rate(state, scheduler)
