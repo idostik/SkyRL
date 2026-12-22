@@ -72,6 +72,15 @@ class DataLoaderConfig(BaseConfig):
             )
         },
     )
+    shuffle: bool = field(
+        default=True,
+        metadata={
+            "help": (
+                "Draw training prompts in a seeded random order. False trains on them in the "
+                "dataset's order, for a curriculum. Evaluation is never shuffled."
+            )
+        },
+    )
 
     def __post_init__(self) -> None:
         if self.num_workers is not None and self.num_workers < 0:

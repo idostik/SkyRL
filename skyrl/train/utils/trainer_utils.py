@@ -958,7 +958,7 @@ def build_dataloader(
     dataloader = StatefulDataLoader(
         dataset,
         batch_size=batch_size if not is_fully_async else 1,
-        shuffle=True if is_train else False,
+        shuffle=is_train and cfg.data.dataloader.shuffle,
         collate_fn=dataset.collate_fn,
         num_workers=num_workers,
         # Unlike `shuffle`/`drop_last`, not branched on `is_train`: both dataloaders are

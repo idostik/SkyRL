@@ -996,6 +996,17 @@ def test_build_dataloader_seeding(dummy_config):
     ), f"Different seeds should produce different first batches, but both gave {first_batch1}"
 
 
+@pytest.mark.parametrize("is_fully_async", [False, True])
+def test_build_dataloader_without_shuffle_keeps_the_dataset_order(dummy_config, is_fully_async):
+    config = copy.deepcopy(dummy_config)
+    config.trainer.train_batch_size = 2
+    config.data.dataloader.num_workers = 0
+    config.data.dataloader.shuffle = False
+    dataset = MultiItemDataset(size=20)
+    batches = build_dataloader(config, dataset, is_train=True, is_fully_async=is_fully_async)
+    assert [item for batch in batches for item in batch] == [dataset[i] for i in range(20)]
+
+
 @pytest.mark.parametrize(
     ("overrides", "expected_num_workers", "expected_persistent", "expected_start_method"),
     [
