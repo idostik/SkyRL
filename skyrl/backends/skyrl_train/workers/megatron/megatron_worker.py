@@ -159,6 +159,7 @@ from skyrl.env_vars import SKYRL_MEGATRON_RANDOM_INIT, SKYRL_WORKER_NCCL_TIMEOUT
 from skyrl.tinker import types
 from skyrl.train.config.config import MegatronDDPConfig, get_config_as_dict
 from skyrl.train.dataset.replay_buffer import Experience
+from skyrl.train.utils.async_utils import cleanup_preserving_primary
 from skyrl.train.utils.utils import update_model_config
 from skyrl.utils.tok import get_tokenizer
 
@@ -1925,6 +1926,7 @@ class MegatronPolicyWorkerBase(MegatronWorker, PolicyWorkerBase):
         self,
         lora_name: str,
         inference_engine_client,
+        pause_and_reset: bool = False,
     ) -> None:
         """Adapter-only sync over the base-model transport; no files.
 
@@ -1978,7 +1980,11 @@ class MegatronPolicyWorkerBase(MegatronWorker, PolicyWorkerBase):
         sent = time.perf_counter()
 
         if rank == 0:
-            await inference_engine_client.load_lora_adapter(lora_name, in_memory=True)
+            await self._swap_lora_adapter(
+                inference_engine_client,
+                lambda: inference_engine_client.load_lora_adapter(lora_name, in_memory=True),
+                pause_and_reset,
+            )
             logger.info(
                 "LoRA sync (memory): adapter {!r} {} unique tensors (+{} aliased, {:.1f}x dedupe), "
                 "exported in {:.2f}s, sent in {:.2f}s, registered on vLLM in {:.2f}s",
@@ -1992,8 +1998,31 @@ class MegatronPolicyWorkerBase(MegatronWorker, PolicyWorkerBase):
             )
         torch.distributed.barrier()
 
+    @staticmethod
+    async def _swap_lora_adapter(inference_engine_client, load, pause_and_reset: bool) -> None:
+        """Load the exported adapter; with ``pause_and_reset``, while paused and followed by a prefix-cache reset.
+
+        For fully-async training with ``clear_kv_cache_on_weight_sync``, where requests are in flight. The pause returns
+        once no model output is outstanding, which vLLM's routed-experts capture requires of a reset (without it the
+        engine dies on "auxiliary output generation changed with output in flight"). The reset follows the load, so the
+        requests are prefilled again with the new adapter and nothing computed with the old one stays in the cache.
+        """
+        if not pause_and_reset:
+            await load()
+            return
+        started = time.perf_counter()
+        await inference_engine_client.pause_generation()
+        async with cleanup_preserving_primary(inference_engine_client.resume_generation, "resume_generation"):
+            await load()
+            await inference_engine_client.reset_prefix_cache(reset_running_requests=True)
+        logger.info("LoRA sync: generation paused for {:.2f}s to swap the adapter", time.perf_counter() - started)
+
     async def _save_lora_adapters_and_sync(
-        self, lora_sync_path, inference_engine_client, lora_name: str = SKYRL_LORA_ADAPTER_NAME
+        self,
+        lora_sync_path,
+        inference_engine_client,
+        lora_name: str = SKYRL_LORA_ADAPTER_NAME,
+        pause_and_reset: bool = False,
     ):
         """Export LoRA adapter weights via Megatron-Bridge and tell the inference engine to load them.
 
@@ -2105,7 +2134,11 @@ class MegatronPolicyWorkerBase(MegatronWorker, PolicyWorkerBase):
             )
 
             if isinstance(inference_engine_client, RemoteInferenceClient):
-                await inference_engine_client.load_lora_adapter(lora_name, lora_sync_path)
+                await self._swap_lora_adapter(
+                    inference_engine_client,
+                    lambda: inference_engine_client.load_lora_adapter(lora_name, lora_sync_path),
+                    pause_and_reset,
+                )
             else:
                 lora_request = LoraLoadRequest(lora_path=lora_sync_path, lora_name=lora_name)
                 await inference_engine_client.update_named_weights(lora_request)
@@ -2127,13 +2160,21 @@ class MegatronPolicyWorkerBase(MegatronWorker, PolicyWorkerBase):
             # before we get here; sync that adapter to vLLM under its own name
             # so sample(model=<model_id>) routes correctly. Single-tenant
             # (model_id=None) keeps the legacy shared path + name.
-            cache_reset_task = self._reset_prefix_cache_task(inference_engine_client, inference_engine_cfg)
+            # With requests in flight the reset has to follow the adapter's load, see `_swap_lora_adapter`.
+            pause_and_reset = self.cfg.fully_async.enabled and self._should_reset_prefix_cache(inference_engine_cfg)
+            cache_reset_task = None
+            if not pause_and_reset:
+                cache_reset_task = self._reset_prefix_cache_task(inference_engine_client, inference_engine_cfg)
             torch.cuda.empty_cache()
             lora_name, lora_sync_path = self._resolve_lora_sync_target(model_id)
             if self._lora_sync_mode_is_memory():
-                await self._publish_lora_adapter_in_memory(lora_name, inference_engine_client)
+                await self._publish_lora_adapter_in_memory(
+                    lora_name, inference_engine_client, pause_and_reset=pause_and_reset
+                )
             else:
-                await self._save_lora_adapters_and_sync(lora_sync_path, inference_engine_client, lora_name=lora_name)
+                await self._save_lora_adapters_and_sync(
+                    lora_sync_path, inference_engine_client, lora_name=lora_name, pause_and_reset=pause_and_reset
+                )
             if cache_reset_task is not None:
                 await cache_reset_task
             if self.cfg.placement.colocate_all:
