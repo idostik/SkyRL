@@ -1404,6 +1404,9 @@ class AlgorithmConfig(BaseConfig):
       ``generator.n_samples_per_prompt`` responses sampled for a prompt), then averaged over
       prompts. Unlike ``"token_mean"``, every prompt contributes equally regardless of how many
       tokens its responses contain.
+    - ``"trajectory_mean"``: average token loss within each trajectory (all its turns together),
+      then averaged over the prompt's trajectories, then over prompts. Unlike ``"prompt_mean"``, a
+      longer trajectory does not count more than a shorter one of the same prompt.
     - ``"token_mean_legacy"``: also accepted, retaining the previous ``"token_mean"`` behavior.
     """
     grpo_norm_by_std: bool = False

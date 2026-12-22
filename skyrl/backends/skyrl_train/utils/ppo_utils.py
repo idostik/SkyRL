@@ -1240,24 +1240,29 @@ def apply_loss_reduction_to_advantages_minibatch(
     max_seq_len: int,
     prompt_boundaries: Optional[List[Tuple[int, int]]] = None,
     normalization: Optional[MinibatchLossNormalization] = None,
+    trajectory_boundaries: Optional[List[Tuple[int, int]]] = None,
 ) -> torch.Tensor:
     """Scale advantages so that summing produces the desired loss reduction.
 
     Only trained rows (those with a loss token) and trained prompts count in a mean's denominator.
     ``advantages`` may be only part of the optimizer step when ``normalization`` describes the
-    whole step, except for "prompt_mean", which counts the prompts in ``prompt_boundaries``.
+    whole step, except for "prompt_mean" and "trajectory_mean", which count the prompts in
+    ``prompt_boundaries``.
 
     Args:
         advantages: Advantage tensor of shape (minibatch_size, seq_len).
             For step-wise training, minibatch_size can be variable.
         loss_mask: Mask of shape (minibatch_size, seq_len) indicating valid loss tokens.
         loss_reduction: One of "token_mean", "token_mean_legacy", "sequence_mean",
-            "seq_mean_token_sum_norm", "prompt_mean".
+            "seq_mean_token_sum_norm", "prompt_mean", "trajectory_mean".
         micro_batch_size: Number of sequences per micro-batch
         max_seq_len: Maximum sequence length.
         prompt_boundaries: Mini-batch-relative (start, end) slices grouping the sequences of
-            each prompt. Required for "prompt_mean"; ignored otherwise.
+            each prompt. Required for "prompt_mean" and "trajectory_mean"; ignored otherwise.
         normalization: The optimizer step's denominators. Defaults to counting this batch.
+        trajectory_boundaries: Mini-batch-relative (start, end) slices grouping the rows of each
+            trajectory (one row per turn in step-wise training). Required for "trajectory_mean";
+            ignored otherwise.
 
     Returns:
         Scaled advantages tensor.
@@ -1306,6 +1311,27 @@ def apply_loss_reduction_to_advantages_minibatch(
         for p_start, p_end in prompt_boundaries:
             prompt_tokens = loss_mask[p_start:p_end].sum().clamp(min=1)
             normalized_advantages[p_start:p_end] = advantages[p_start:p_end] / (num_prompts * prompt_tokens)
+
+    # Option 5: Trajectory level mean - token mean within each trajectory (all its turns together),
+    # averaged over the prompt's trajectories, then over prompts. Every trajectory of a prompt counts
+    # equally however long it is, where "sequence_mean" averages over rows, i.e. turns, in step-wise training.
+    elif loss_reduction == "trajectory_mean":
+        if prompt_boundaries is None or trajectory_boundaries is None:
+            raise ValueError(
+                "`trajectory_mean` loss reduction requires `prompt_boundaries` and `trajectory_boundaries`"
+            )
+        num_prompts = max(1, sum(bool(trained_rows[p_start:p_end].any()) for p_start, p_end in prompt_boundaries))
+        for p_start, p_end in prompt_boundaries:
+            trained = [
+                (t_start, t_end)
+                for t_start, t_end in trajectory_boundaries
+                if p_start <= t_start < p_end and trained_rows[t_start:t_end].any()
+            ]
+            for t_start, t_end in trained:
+                trajectory_tokens = loss_mask[t_start:t_end].sum()
+                normalized_advantages[t_start:t_end] = advantages[t_start:t_end] / (
+                    num_prompts * len(trained) * trajectory_tokens
+                )
 
     else:
         raise ValueError(f"Invalid loss reduction type: {loss_reduction}")

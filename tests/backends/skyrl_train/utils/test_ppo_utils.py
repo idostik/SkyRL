@@ -716,6 +716,35 @@ class TestApplyLossReductionToAdvantagesMinibatch:
         loss = reduce_loss(scaled, loss_mask)
         assert torch.allclose(loss, torch.tensor(4.25))
 
+    def test_trajectory_mean(self):
+        """Trajectory mean: token mean over all turns of a trajectory, then over trajectories, then prompts."""
+        # Prompt 0: a two-turn trajectory (rows 0-1), a one-turn one (row 2) and a masked one (row 3).
+        # Prompt 1: a one-turn trajectory (row 4). Prompt 2: masked whole (row 5).
+        advantages = torch.tensor([[1.0, 2.0], [3.0, 4.0], [8.0, 9.0], [5.0, 5.0], [7.0, 9.0], [6.0, 6.0]])
+        loss_mask = torch.tensor([[1.0, 1.0], [1.0, 0.0], [1.0, 0.0], [0.0, 0.0], [1.0, 1.0], [0.0, 0.0]])
+        # prompt 0: ((1+2+3)/3 + 8/1) / 2 = 5; prompt 1: (7+9)/2 = 8; mean over trained prompts = 6.5
+        scaled = apply_loss_reduction_to_advantages_minibatch(
+            advantages=advantages,
+            loss_mask=loss_mask,
+            loss_reduction="trajectory_mean",
+            micro_batch_size=1,
+            max_seq_len=2,
+            prompt_boundaries=[(0, 4), (4, 5), (5, 6)],
+            trajectory_boundaries=[(0, 2), (2, 3), (3, 4), (4, 5), (5, 6)],
+        )
+        torch.testing.assert_close(reduce_loss(scaled, loss_mask), torch.tensor(6.5))
+
+    def test_trajectory_mean_requires_boundaries(self):
+        with pytest.raises(ValueError, match="trajectory_boundaries"):
+            apply_loss_reduction_to_advantages_minibatch(
+                advantages=torch.tensor([[1.0]]),
+                loss_mask=torch.tensor([[1.0]]),
+                loss_reduction="trajectory_mean",
+                micro_batch_size=1,
+                max_seq_len=1,
+                prompt_boundaries=[(0, 1)],
+            )
+
     @pytest.mark.parametrize(
         "loss_reduction", ["token_mean", "sequence_mean", "seq_mean_token_sum_norm", "prompt_mean"]
     )

@@ -67,6 +67,7 @@ from skyrl.train.generators.base import (
     GeneratorInput,
     GeneratorInterface,
     GeneratorOutput,
+    trajectory_row_spans,
 )
 from skyrl.train.generators.utils import (
     get_metrics_from_generator_output,
@@ -1007,6 +1008,10 @@ class RayPPOTrainer:
         # Per-prompt boundaries (used by the `prompt_mean` loss reduction). Policy-only,
         # since advantage normalization only applies to the policy.
         training_input.metadata["policy_prompt_boundaries"] = compute_prompt_boundaries(uids)
+        # Per-trajectory boundaries (used by the `trajectory_mean` loss reduction).
+        training_input.metadata["policy_trajectory_boundaries"] = trajectory_row_spans(
+            generator_output.get("is_last_step"), len(uids)
+        )
         if self.cfg.trainer.critic.model.path is not None:
             training_input.metadata["critic_mini_batch_boundaries"] = compute_prompt_mini_batch_boundaries(
                 uids, self.cfg.trainer.critic_mini_batch_size, train_batch_size, is_stepwise, n_samples_per_prompt
@@ -1553,6 +1558,7 @@ class RayPPOTrainer:
         mini_batch_boundaries: List[Tuple[int, int]],
         normalizations: List[MinibatchLossNormalization],
         prompt_boundaries: Optional[List[Tuple[int, int]]] = None,
+        trajectory_boundaries: Optional[List[Tuple[int, int]]] = None,
     ) -> TrainingInputBatch:
         advantages = data["advantages"]
 
@@ -1569,15 +1575,20 @@ class RayPPOTrainer:
         normalized_advantages = torch.zeros_like(advantages)
         for (start_idx, end_idx), normalization in zip(mini_batch_boundaries, normalizations, strict=True):
             mini_batch = data[start_idx:end_idx]
-            # For prompt_mean, select the prompt boundaries falling within this mini-batch
-            # and rebase them to mini-batch-relative indices.
-            mb_prompt_boundaries = None
-            if prompt_boundaries is not None:
-                mb_prompt_boundaries = [
-                    (p_start - start_idx, p_end - start_idx)
-                    for p_start, p_end in prompt_boundaries
-                    if start_idx <= p_start < end_idx
-                ]
+            # For prompt_mean and trajectory_mean, select the boundaries falling within this
+            # mini-batch and rebase them to mini-batch-relative indices.
+            mb_prompt_boundaries, mb_trajectory_boundaries = (
+                (
+                    None
+                    if boundaries is None
+                    else [
+                        (start - start_idx, end - start_idx)
+                        for start, end in boundaries
+                        if start_idx <= start < end_idx
+                    ]
+                )
+                for boundaries in (prompt_boundaries, trajectory_boundaries)
+            )
             normalized_advantages[start_idx:end_idx] = apply_loss_reduction_to_advantages_minibatch(
                 advantages=mini_batch["advantages"],
                 loss_mask=mini_batch["loss_mask"],
@@ -1586,6 +1597,7 @@ class RayPPOTrainer:
                 max_seq_len=self.cfg.trainer.algorithm.max_seq_len,
                 prompt_boundaries=mb_prompt_boundaries,
                 normalization=normalization,
+                trajectory_boundaries=mb_trajectory_boundaries,
             )
 
         data["advantages"] = normalized_advantages
@@ -1615,7 +1627,10 @@ class RayPPOTrainer:
         if model == "policy":
             # Normalize advantages for policy training; critic training does not need this
             prompt_boundaries = data.metadata.get("policy_prompt_boundaries")
-            data = self._normalize_advantages(data, boundaries, normalizations, prompt_boundaries)
+            trajectory_boundaries = data.metadata.get("policy_trajectory_boundaries")
+            data = self._normalize_advantages(
+                data, boundaries, normalizations, prompt_boundaries, trajectory_boundaries
+            )
 
         all_metrics: Dict[str, List[float]] = defaultdict(list)
 

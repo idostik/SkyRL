@@ -21,6 +21,7 @@ from skyrl.backends.skyrl_train.utils.loss_normalization import (
 from skyrl.backends.skyrl_train.workers.worker import CriticWorkerBase, PolicyWorkerBase
 from skyrl.backends.skyrl_train.workers.worker_utils import BatchIterator
 from skyrl.train.config import SkyRLTrainConfig
+from skyrl.train.generators.base import trajectory_row_spans
 from skyrl.train.trainer import RayPPOTrainer
 from skyrl.train.utils.utils import validate_batch_sizes
 from tests.backends.skyrl_train.sample_support_helpers import csr
@@ -762,6 +763,34 @@ def test_batch_advantage_normalization_ignores_padding_rows():
     real = data["advantages"][data["response_mask"].bool()]
     expected = (real - real.mean()) / real.std(unbiased=False) / data["loss_mask"].sum()
     torch.testing.assert_close(normalize(data)[data["response_mask"].bool()], expected)
+
+
+def test_trajectory_mean_counts_every_trajectory_of_a_prompt_once():
+    """Over two mini-batches of step-wise rows, each trajectory's tokens carry the same total weight, padding none."""
+    cfg = SkyRLTrainConfig()
+    cfg.trainer.algorithm.loss_reduction = "trajectory_mean"
+    is_last_step = [False, False, True, True, True, False, True]
+    prompt_boundaries, trajectory_boundaries = [(0, 4), (4, 7)], trajectory_row_spans(is_last_step, 7)
+    loss_mask = torch.tensor([[1, 1], [1, 0], [1, 1], [1, 0], [1, 1], [1, 1], [1, 1]])
+    data = TrainingInputBatch(
+        {
+            "sequences": torch.zeros(7, 4, dtype=torch.long),
+            "attention_mask": torch.ones(7, 4, dtype=torch.long),
+            "advantages": torch.ones(7, 2),
+            "response_mask": loss_mask,
+            "loss_mask": loss_mask,
+        }
+    )
+    padded = pad_training_input_batch(data, 2)
+    mini_batches = [(0, 4), (4, 7)]
+    normalizations = [MinibatchLossNormalization.from_batch(padded[start:end]) for start, end in mini_batches]
+    weights = RayPPOTrainer._normalize_advantages(
+        SimpleNamespace(cfg=cfg), padded, mini_batches, normalizations, prompt_boundaries, trajectory_boundaries
+    )["advantages"]
+    per_row = (weights[:7] * loss_mask).sum(dim=-1)
+    per_trajectory = torch.stack([per_row[start:end].sum() for start, end in trajectory_boundaries])
+    torch.testing.assert_close(per_trajectory, torch.full((4,), 0.5))
+    assert not weights[7:].any()
 
 
 def test_save_checkpoints_marks_latest_only_once_write_is_durable(

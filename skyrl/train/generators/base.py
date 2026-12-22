@@ -206,7 +206,7 @@ class StoredRolloutGroup:
             else:
                 group_fields[key] = value
         trajectories, payloads = [], []
-        for start, end in _trajectory_row_spans(output.get("is_last_step"), num_rows):
+        for start, end in trajectory_row_spans(output.get("is_last_step"), num_rows):
             rows = {key: _slice_rows(value, start, end) for key, value in row_fields.items()}
             payload = {key: rows.pop(key) for key in list(rows) if key in PAYLOAD_KEYS}
             summary = RolloutSummary.from_output({**rows, **payload})
@@ -252,7 +252,7 @@ def _slice_rows(value: Union[list, Dict[str, list]], start: int, end: int) -> Un
     return value[start:end]
 
 
-def _trajectory_row_spans(is_last_step: Optional[List[bool]], num_rows: int) -> List[Tuple[int, int]]:
+def trajectory_row_spans(is_last_step: Optional[List[bool]], num_rows: int) -> List[Tuple[int, int]]:
     """``(start, end)`` row spans, one per trajectory: step-wise rows end at each last step."""
     if is_last_step is None:
         return [(row, row + 1) for row in range(num_rows)]
