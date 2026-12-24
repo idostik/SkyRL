@@ -5,6 +5,7 @@ UID tracking, and the consumer's exhaustion-aware buffer drain.
 """
 
 import asyncio
+import contextlib
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -260,6 +261,42 @@ def test_should_keep_group():
     assert keep(_trainer_with_tol(0.0), _group([1.0, 1.0, 0.0], [[1], [1], [0]])) is False
     # Near-equal float rewards within tol -> drop.
     assert keep(_trainer_with_tol(1e-6), _group([0.6667, 0.66670001], [[1], [1]])) is False
+
+
+@pytest.mark.asyncio
+async def test_collect_skips_fully_masked_group():
+    """A group whose rollouts are all masked is neither trained on nor merged into the metrics."""
+    groups = [
+        _group([0.0, 0.0], [[0], [0]], uid="masked"),
+        _group([1.0, 1.0], [[1], [1]], uid="equal"),
+        _group([1.0, 0.0], [[1], [1]], uid="mixed"),
+    ]
+    filtered, freed = [], []
+
+    async def _drain(*_):
+        return groups.pop(0) if groups else None
+
+    async def _mark(uids):
+        filtered.extend(uids)
+
+    async def _free():
+        freed.append(1)
+
+    trainer = _trainer_with_tol(0.0)
+    trainer.mini_batch_size, trainer.sample_full_batch = 1, True
+    trainer.all_metrics, trainer.all_timings = {}, {}
+    trainer._phase_gauge = SimpleNamespace(timed_phase=lambda *_: contextlib.nullcontext())
+    trainer._drain_next_group = _drain
+    trainer._should_keep_group = lambda group: FullyAsyncRayPPOTrainer._should_keep_group(trainer, group)
+    trainer._staleness_manager = SimpleNamespace(on_rollout_filtered=_free)
+    trainer.async_train_dataloader = SimpleNamespace(mark_filtered_uids=_mark)
+
+    kept, dropped, exhausted = await FullyAsyncRayPPOTrainer._collect_generation_mini_batch(
+        trainer, asyncio.Queue(), asyncio.Event(), None
+    )
+
+    assert [g.uid for g in kept] == ["mixed"] and [g.uid for g in dropped] == ["equal"] and not exhausted
+    assert filtered == ["masked", "equal"] and len(freed) == 2
 
 
 def test_reprefix_metrics():

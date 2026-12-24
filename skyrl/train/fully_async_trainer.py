@@ -995,7 +995,14 @@ class FullyAsyncRayPPOTrainer(RayPPOTrainer):
                     epoch_exhausted = True
                     break
                 try:
-                    if self._should_keep_group(group):
+                    if not any(sum(mask) for mask in group.generator_output["loss_masks"]):
+                        # Every rollout is masked (e.g. one of the group failed for good). Nothing to train on, and
+                        # without per-token fields such as routed experts it can't be merged with other groups, not
+                        # even for the metrics of `dropped_groups`.
+                        logger.warning(f"sample_full_batch: skipping group {group.uid}, all of its rollouts are masked")
+                        await self._staleness_manager.on_rollout_filtered()
+                        await self.async_train_dataloader.mark_filtered_uids([group.uid])
+                    elif self._should_keep_group(group):
                         kept_groups.append(group)
                         buffer_pbar.update(1)
                         buffer_pbar.set_postfix({"buffer qsize": generation_output_group_buffer.qsize()})
