@@ -6,6 +6,7 @@ from unittest.mock import patch
 
 import numpy as np
 import pytest
+import torch
 
 from skyrl.backends.skyrl_train.utils.sample_support import SAMPLE_SUPPORT_DTYPE
 from skyrl.train.generators.base import GeneratorOutput, TrajectoryID
@@ -20,6 +21,29 @@ from skyrl.train.generators.utils import (
 from skyrl.train.utils.utils import validate_cfg
 from tests.backends.skyrl_train.sample_support_helpers import csr, dense
 from tests.train.util import example_dummy_config
+
+
+@pytest.mark.parametrize("order", [(0, 1), (1, 0)])
+def test_concatenation_of_prompts_with_and_without_images(order):
+    """A batch may mix them (fully-async: one output per prompt): text rows get zero-row tensors, whichever comes first."""
+    text: GeneratorOutput = {
+        "prompt_token_ids": [[1], [2]],
+        "response_ids": [[3], [4]],
+        "rewards": [1.0, 0.0],
+        "loss_masks": [[1], [1]],
+        "stop_reasons": ["stop", "stop"],
+        "rollout_logprobs": [[0.1], [0.2]],
+        "pixel_values": None,
+        "image_grid_thw": None,
+    }
+    grid = torch.tensor([[1, 2, 2]])
+    images: GeneratorOutput = {**text, "pixel_values": [torch.ones(4, 6)] * 2, "image_grid_thw": [grid] * 2}
+    joined = concatenate_generator_outputs([(text, images)[i] for i in order])
+    rows = [i for i in order for _ in range(2)]
+    assert [tuple(t.shape) for t in joined["pixel_values"]] == [((0, 6), (4, 6))[i] for i in rows]
+    assert [t.tolist() for t in joined["image_grid_thw"]] == [([], [[1, 2, 2]])[i] for i in rows]
+    assert text["pixel_values"] is None  # the inputs stay as they were
+    assert not concatenate_generator_outputs([text, text]).get("pixel_values")
 
 
 def test_generator_output_concatenation():

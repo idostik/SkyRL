@@ -293,6 +293,23 @@ def _last_step_only(
     return [v for v, last in zip(values, is_last_step) if last]
 
 
+def _with_empty_images(generator_outputs: List[GeneratorOutput]) -> List[GeneratorOutput]:
+    """The outputs with ``pixel_values`` and ``image_grid_thw`` on all of them, if any has them.
+
+    A batch may mix prompts with and without images. A row without images carries zero-row tensors, as it does within
+    one output (``TensorList`` holds a tensor per row).
+    """
+    for key in ("pixel_values", "image_grid_thw"):
+        shaped = next((output[key][0] for output in generator_outputs if output.get(key)), None)
+        if shaped is not None:
+            empty = shaped.new_empty((0, *shaped.shape[1:]))
+            generator_outputs = [
+                output if output.get(key) else {**output, key: [empty] * len(output["response_ids"])}
+                for output in generator_outputs
+            ]
+    return generator_outputs
+
+
 def concatenate_generator_outputs(
     generator_outputs: List[GeneratorOutput],
     step_wise: bool = False,
@@ -323,6 +340,7 @@ def concatenate_generator_outputs(
                 f"generator outputs are expected to all have null {all_or_nothing_field} or all non-null, "
                 "but received a mix"
             )
+    generator_outputs = _with_empty_images(generator_outputs)
     first = generator_outputs[0]
     result: GeneratorOutput = {
         "prompt_token_ids": _flatten_field(generator_outputs, "prompt_token_ids"),
