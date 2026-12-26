@@ -18,6 +18,7 @@ from skyrl.backends.skyrl_train.patches.megatron.qwen4_exp.layer_specs import (
     Qwen4ExpTransformerLayer,
     build_qwen4_exp_layer_spec,
 )
+from skyrl.backends.skyrl_train.patches.megatron.qwen4_exp.vision import attach_images
 
 
 @dataclass
@@ -50,6 +51,8 @@ class Qwen4ExpModelProvider(GPTModelProvider):
     # (``model.language_model.layers.<i>.ple.``); set by the bridge.
     qwen4_hf_path: Optional[str] = None
     qwen4_ple_hf_prefix: Optional[str] = None
+    # Put the checkpoint's frozen vision tower in front of the text model (``vision.py``).
+    qwen4_images: bool = False
 
     def provide(self, pre_process=None, post_process=None, vp_stage=None):
         if self.tensor_model_parallel_size > 1 and not self.sequence_parallel:
@@ -69,6 +72,15 @@ class Qwen4ExpModelProvider(GPTModelProvider):
 
         layers = [m for m in model.modules() if isinstance(m, Qwen4ExpTransformerLayer)]
         cp_group = parallel_state.get_context_parallel_group() if self.context_parallel_size > 1 else None
+        images = None
+        if self.qwen4_images:
+            images = attach_images(
+                model,
+                self,
+                self.params_dtype,
+                torch.cuda.current_device(),
+                parallel_state.get_tensor_model_parallel_group() if self.tensor_model_parallel_size > 1 else None,
+            )
 
         def _stash_tokens(module, args, kwargs):
             input_ids = args[0] if args else kwargs.get("input_ids")
@@ -85,6 +97,10 @@ class Qwen4ExpModelProvider(GPTModelProvider):
                 layer.cp_layout = layout
             for ple in ples:
                 ple.set_tokens(input_ids, cu, layout)
+            if images is not None:
+                kwargs = dict(kwargs)  # GPTModel does not take these two
+                images.set(input_ids, cu, kwargs.pop("pixel_values", None), kwargs.pop("image_grid_thw", None), layout)
+            return args, kwargs
 
         model.register_forward_pre_hook(_stash_tokens, with_kwargs=True)
         return model

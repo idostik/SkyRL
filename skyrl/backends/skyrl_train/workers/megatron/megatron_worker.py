@@ -392,12 +392,12 @@ class MegatronWorker:
                 "generator.inference_engine.language_model_only=true "
                 "(the vision tower stays frozen in the inference engine)."
             )
-        if self.is_vlm and getattr(hf_config_original, "model_type", None) in ("qwen4_exp", "qwen4_moe"):
-            # Qwen4ExpBridge / Qwen4MoeBridge only build the language model (see patches/megatron/qwen4_exp).
+        qwen4_images = self.is_vlm and getattr(hf_config_original, "model_type", None) in ("qwen4_exp", "qwen4_moe")
+        if qwen4_images and not self.cfg.remove_microbatch_padding:
             raise ValueError(
-                "Qwen3.8-Flash-Next (qwen4_exp) and Qwen4 (qwen4_moe) are supported text-only on the Megatron backend: "
-                "set trainer.policy.language_model_only=true and "
-                "generator.inference_engine.language_model_only=true."
+                "Qwen3.8-Flash-Next (qwen4_exp) and Qwen4 (qwen4_moe) take images only in packed sequences: "
+                "set trainer.remove_microbatch_padding=true, or train on text only with "
+                "trainer.policy.language_model_only=true and generator.inference_engine.language_model_only=true."
             )
 
         override_config_kwargs = {
@@ -484,6 +484,8 @@ class MegatronWorker:
         # Random init needs no extra sync: MegatronStrategy.set_seed seeds every TP rank alike and calls
         # model_parallel_cuda_manual_seed, so TP-replicated parameters come out identical.
         provider = bridge.to_megatron_provider(load_weights=not SKYRL_MEGATRON_RANDOM_INIT)
+        if qwen4_images:
+            provider.qwen4_images = True  # the frozen vision tower, see patches/megatron/qwen4_exp/vision.py
 
         if not enable_mtp and getattr(provider, "mtp_num_layers", None):
             logger.info(f"Disabling MTP for training (mtp_num_layers={provider.mtp_num_layers} -> None)")

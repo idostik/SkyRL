@@ -527,7 +527,9 @@ class Qwen4ExpQSAIndexer(nn.Module):
         """Selection for the attention input ``hidden_states`` ([T, 1, C] packed), or None if dense.
 
         ``rotary_pos_emb`` is megatron-core's RoPE angle table ([>=L, 1, 1, rot], or a (q, k) pair
-        of them); positions restart at 0 in every packed sequence, as in the main attention.
+        of them); positions restart at 0 in every packed sequence, as in the main attention. A table
+        with more rows than the longest padded sequence has one row per token of the packed stream
+        instead (images, ``vision.py``), which is megatron-core's own rule for packed RoPE.
 
         Under CP (``cp_layout``) ``hidden_states`` holds this rank's two chunks of every sequence
         (padded lengths, chunks of whole blocks): the blocks are pooled locally and gathered, and
@@ -562,20 +564,24 @@ class Qwen4ExpQSAIndexer(nn.Module):
         freqs = freqs.reshape(freqs.shape[0], -1)
         if freqs.shape[0] < max(lengths):
             raise ValueError(f"RoPE table of {freqs.shape[0]} positions for a {max(lengths)}-token sequence.")
+        max_padded = getattr(packed_seq_params, "max_seqlen_q", None)
+        per_token = max_padded is not None and freqs.shape[0] > max_padded
         x = hidden_states.reshape(s, -1)
         if cp_layout is not None:
-            return self._select_cp(x, freqs, starts, lengths, cp_layout)
+            return self._select_cp(x, freqs, starts, lengths, cp_layout, per_token)
         sequences = []
         for start, length in zip(starts, lengths):
             block_mask = None
             if length > self.max_dense_length:
-                f = freqs[:length].float()
+                f = (freqs[start : start + length] if per_token else freqs[:length]).float()
                 # HF casts cos/sin to the activation dtype before applying them.
                 block_mask = self.select_sequence(x[start : start + length], f.cos().to(x.dtype), f.sin().to(x.dtype))
             sequences.append(QSASequenceSelection(start, length, block_mask))
         return QSASelection(sequences, self.compress_ratio)
 
-    def _select_cp(self, x: Tensor, freqs: Tensor, starts, lengths, layout: CPLayout) -> QSASelection:
+    def _select_cp(
+        self, x: Tensor, freqs: Tensor, starts, lengths, layout: CPLayout, per_token: bool = False
+    ) -> QSASelection:
         r, size = self.compress_ratio, layout.size
         if any(length % (2 * size * r) for length in lengths):
             raise ValueError(
@@ -585,7 +591,7 @@ class Qwen4ExpQSAIndexer(nn.Module):
         cu = layout.cu_seqlens_padded.long()
         seq_of_row = torch.searchsorted(cu, layout.positions, right=True) - 1
         pos = layout.positions - cu[seq_of_row]  # position within the sequence
-        f = freqs[pos].float()
+        f = freqs[layout.positions if per_token else pos].float()
         cos, sin = f.cos().to(x.dtype), f.sin().to(x.dtype)
         q, k = self._project(x, cos, sin)
         keys = layout.gather_blocks_no_grad(self._pool_keys(k, cos, sin), r)  # [T / r, d] global block order

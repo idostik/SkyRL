@@ -886,6 +886,16 @@ def model_owns_vlm_packing(model: Union[nn.Module, List[nn.Module]]) -> bool:
     return bool(chunks) and all(isinstance(unwrap_model(chunk), Qwen3VLModel) for chunk in chunks)
 
 
+def takes_images_in_packed_stream(model: Union[nn.Module, List[nn.Module]]) -> bool:
+    """Whether the VLM places images in a packed stream that SkyRL has already split over CP.
+
+    True for Qwen4Exp / Qwen4 (``patches/megatron/qwen4_exp/vision.py``), a text ``GPTModel`` whose hooks
+    add the image features and the 3-D RoPE positions of this rank's tokens.
+    """
+    chunks = model if isinstance(model, (list, tuple)) else [model]
+    return bool(chunks) and all(getattr(unwrap_model(c), "takes_images_in_packed_stream", False) for c in chunks)
+
+
 def get_model_config(model):
     return get_attr_wrapped_model(model, "config", allow_none=False)
 

@@ -30,3 +30,13 @@ def test_qwen3_vl_model_class():
 
 def test_every_chunk_must_own_packing():
     assert not megatron_utils.model_owns_vlm_packing([_fake_qwen3_vl_model(), nn.Linear(2, 2)])
+
+
+def test_marked_text_model_takes_images_in_packed_stream():
+    """Qwen4's hooks mark the text model; it packs images without owning the packing (SkyRL splits CP)."""
+    marked = nn.Linear(2, 2)
+    marked.takes_images_in_packed_stream = True
+    assert megatron_utils.takes_images_in_packed_stream([marked])
+    assert not megatron_utils.model_owns_vlm_packing([marked])
+    assert not megatron_utils.takes_images_in_packed_stream([marked, nn.Linear(2, 2)])
+    assert not megatron_utils.takes_images_in_packed_stream([])

@@ -11,10 +11,13 @@ Megatron-Bridge (``megatron/bridge/models/qwen/``):
   GDN-or-attention / MoE block spec.
 - ``provider``: ``Qwen4ExpModelProvider``.
 - ``bridge``: ``Qwen4ExpBridge``; importing it registers the bridge.
+- ``vision``: images. The checkpoint's vision tower, frozen and outside the text model, and 3-D RoPE
+  positions for the packed stream. Built when the model is trained with ``language_model_only=false``.
 
 Limits: PP=1; TP > 1 needs sequence parallelism; CP > 1 needs packed sequences (see
-``context_parallel.py``; split-K cuDNN QSA on Blackwell, FlexAttention elsewhere); no MTP training; text only; PLE table
-frozen. Up to ``indexer_budget + indexer_compress_ratio - 1`` tokens attention is exactly dense
+``context_parallel.py``; split-K cuDNN QSA on Blackwell, FlexAttention elsewhere); no MTP training;
+images need packed sequences, no videos; vision tower and PLE table frozen. Up to
+``indexer_budget + indexer_compress_ratio - 1`` tokens attention is exactly dense
 and stays on the fused TE kernel. Longer sequences (where the QSA indexer drops keys) need packed
 (THD) input and run ``qsa_sparse_attention``: cuDNN frontend's QSA kernels on Blackwell when the
 installed cudnn-frontend has them, else FlexAttention on CUDA, else a chunked, masked torch SDPA.

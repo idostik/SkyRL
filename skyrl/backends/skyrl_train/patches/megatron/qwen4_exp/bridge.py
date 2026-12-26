@@ -3,7 +3,7 @@ Qwen4 (``Qwen4MoeForConditionalGeneration``, which transformers subclasses from 
 
 Only the language model is bridged (``model.language_model.*`` and ``lm_head``). Not bridged:
 
-- the vision tower (``model.visual.*``): stays frozen in the inference engine;
+- the vision tower (``model.visual.*``): frozen; training with images loads it by itself (``vision.py``);
 - the MTP head (``mtp.*``): not built for training (``mtp_num_layers=None``), so the rollout
   engine's drafter keeps the base weights;
 - the PLE n-gram table and its hashing buffers (``ple.ple_embedding.*``): ~51B frozen parameters,

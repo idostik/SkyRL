@@ -23,6 +23,7 @@ from skyrl.backends.skyrl_train.distributed.megatron.megatron_utils import (
     get_model_config,
     make_batch_generator,
     model_owns_vlm_packing,
+    takes_images_in_packed_stream,
 )
 from skyrl.backends.skyrl_train.distributed.megatron.model_utils import (
     from_parallel_hidden_to_logprobs,
@@ -111,6 +112,7 @@ class MegatronModelWrapper:
         # Sample packing for VLMs needs a model that computes mRoPE positions from the packed
         # stream itself; other VLMs only run unpacked (see _assert_vlm_supported).
         self.model_owns_vlm_packing = is_vlm and model_owns_vlm_packing(self.actor_module)
+        self.packs_images = self.model_owns_vlm_packing or (is_vlm and takes_images_in_packed_stream(self.actor_module))
         # Fuse the LM-head projection into the chunked log-prob/entropy via the
         # GPTModel output_processor hook (avoids materializing the full
         # [B, S, vocab//TP] logits + its fp32 grad). See model_utils.
@@ -267,7 +269,8 @@ class MegatronModelWrapper:
         Megatron-Bridge's Qwen3-VL model rebuilds 3D mRoPE positions per packed
         sub-sequence from ``packed_seq_params`` (``rope.get_rope_index``), without
         re-packing the stream (NVIDIA-NeMo/Megatron-Bridge#4532). Other VLMs only run
-        unpacked (``model_owns_vlm_packing``).
+        unpacked (``model_owns_vlm_packing``), except Qwen4, which takes the stream as SkyRL splits
+        it for text models (``takes_images_in_packed_stream``).
 
         Context parallelism: for those models the full packed stream goes to every CP rank
         (``RankView.shard_for_cp=False``) and the model computes mRoPE,
@@ -275,11 +278,11 @@ class MegatronModelWrapper:
         expected in the same 2*CP zigzag layout SkyRL's packed log-prob gather uses
         (test_megatron_vlm_cp_vs_no_cp checks this).
         """
-        if self.remove_microbatch_padding and not self.model_owns_vlm_packing:
+        if self.remove_microbatch_padding and not self.packs_images:
             model_cls = type(unwrap_model(self.actor_module[0])).__name__
             raise ValueError(
                 "trainer.remove_microbatch_padding=true (sample packing) is supported for VLMs only on "
-                "Megatron-Bridge's Qwen3VLModel (Qwen3-VL, Qwen3.5-VL), which rebuilds mRoPE positions per "
+                "Megatron-Bridge's Qwen3VLModel (Qwen3-VL, Qwen3.5-VL) and Qwen4, which rebuild mRoPE positions per "
                 f"packed sample; got {model_cls}. Set trainer.remove_microbatch_padding=false."
             )
         # CP needs packing (validate_megatron_cfg), so the check above also limits VLM CP to models that
